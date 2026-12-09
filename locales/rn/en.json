@@ -524,6 +524,10 @@
     "badge": {
       "to": "to {identity}",
       "via": "via {identity}"
+    },
+    "form": {
+      "signature_byte_count": "{bytes} bytes",
+      "signature_too_large": "The signature is larger than this server allows."
     }
   },
   "login": {
@@ -1189,7 +1193,10 @@
         "error_title": "Update failed"
       },
       "encryption": {
-        "no_keys": "Add a public key first - encryption at rest needs one."
+        "aes256gcm": "AES-256-GCM",
+        "chacha20": "ChaCha20-Poly1305",
+        "no_keys": "Add a public key first - encryption at rest needs one.",
+        "on": "On"
       },
       "load_error": "Failed to load security settings.",
       "not_supported": "Account security management requires a Stalwart server. These features are not available for this account.",

@@ -1,6 +1,7 @@
 import type { FilterRule, SieveCapabilities, SieveScript, VacationForward } from '../sieve/types';
 import { parseScript, type ParseResult } from '../sieve/parser';
-import { generateScript, VACATION_SCRIPT_NAME } from '../sieve/generator';
+import { generateScript } from '../sieve/generator';
+import { MANAGED_SCRIPT_NAME, splitServerScripts } from '../sieve/server-scripts';
 import {
   activateSieveScript,
   createSieveScript,
@@ -28,14 +29,17 @@ import type { AccountRef } from '../../api/op-scope';
 /** The account's filters as the server has them right now. */
 export interface AccountFilters {
   accountId: string;
-  /** The script Bulwark writes: the active non-vacation script, else the first one. */
+  /** The script Bulwark writes: the active script that is not the server's vacation script, else the first one. */
   script: SieveScript | null;
   /** The script's content, byte for byte ('' when there is no script). */
   content: string;
   parsed: ParseResult;
   /** The script that is active now, which may be the vacation script, or none. */
   activeScriptId: string | null;
+  /** The auto-reply runs from the script (see GenerateOptions.includeVacation). */
   includeVacation: boolean;
+  /** The name the vacation include uses: `managed` on Stalwart 1.2+, else `vacation`. */
+  vacationScriptName: string;
   capabilities: SieveCapabilities | null;
 }
 
@@ -105,6 +109,19 @@ export function supportsInclude(capabilities: SieveCapabilities | null): boolean
 }
 
 /**
+ * Stalwart 1.2+ (the server's script is `managed`): the filters script
+ * always includes it, with the auto-reply on or off, because it also holds
+ * the server's mail rules and sender lists, and the server switches the
+ * filters off for it when it has to run and is not included. Before 1.2
+ * (`vacation`) the include goes with the auto-reply only. Unknown
+ * capabilities count as having `include`: every 1.2 server has it, and a
+ * write that needs them waits for them (dependsOnCapabilities).
+ */
+export function includesManaged(vacationScriptName: string, capabilities: SieveCapabilities | null): boolean {
+  return vacationScriptName === MANAGED_SCRIPT_NAME && (!capabilities || supportsInclude(capabilities));
+}
+
+/**
  * `account`: a Sieve account id, or a scope that binds every read to its
  * connection (undefined: the user's own Sieve account on the live one).
  */
@@ -113,13 +130,12 @@ export async function readAccountFilters(account: AccountRef): Promise<AccountFi
   const { accountId } = at;
   const capabilities = getSieveCapabilities(at);
   const allScripts = await getSieveScripts(at);
-  // The server-managed 'vacation' script (RFC 9661 §4) can only be changed
-  // through VacationResponse/set.
-  const scripts = allScripts.filter((s) => s.name !== VACATION_SCRIPT_NAME);
+  // The server's vacation script (`vacation`, or `managed` on Stalwart 1.2+;
+  // RFC 9661 §4) can only be changed through VacationResponse/set.
+  const { vacationScript, vacationScriptName, filters: scripts } = splitServerScripts(allScripts);
   // Writing activates the filters script, which switches off an active
   // server vacation script. Include it instead so both keep working.
-  const vacationActive =
-    allScripts.some((s) => s.name === VACATION_SCRIPT_NAME && s.isActive) && supportsInclude(capabilities);
+  const vacationActive = !!vacationScript?.isActive && supportsInclude(capabilities);
   const script = scripts.find((s) => s.isActive) || scripts[0] || null;
   const activeScriptId = allScripts.find((s) => s.isActive)?.id ?? null;
 
@@ -131,6 +147,7 @@ export async function readAccountFilters(account: AccountRef): Promise<AccountFi
       parsed: { rules: [], isOpaque: false, externalRequires: [] },
       activeScriptId,
       includeVacation: vacationActive,
+      vacationScriptName,
       capabilities,
     };
   }
@@ -144,6 +161,7 @@ export async function readAccountFilters(account: AccountRef): Promise<AccountFi
     parsed,
     activeScriptId,
     includeVacation: !parsed.isOpaque && (!!parsed.includeVacation || vacationActive),
+    vacationScriptName,
     capabilities,
   };
 }
@@ -151,11 +169,13 @@ export async function readAccountFilters(account: AccountRef): Promise<AccountFi
 /** The script for `rules`, keeping the account's vacation, its forwarding and external requires. */
 export function renderFiltersScript(
   rules: FilterRule[],
-  filters: Pick<AccountFilters, 'parsed' | 'includeVacation' | 'capabilities'>,
+  filters: Pick<AccountFilters, 'parsed' | 'includeVacation' | 'vacationScriptName' | 'capabilities'>,
 ): string {
   return generateScript(rules, filters.parsed.vacation, {
     externalRequires: filters.parsed.externalRequires,
     includeVacation: filters.includeVacation,
+    includeManaged: includesManaged(filters.vacationScriptName, filters.capabilities),
+    vacationScriptName: filters.vacationScriptName,
     vacationForward: filters.parsed.vacationForward,
     vacationAudience: filters.parsed.vacationAudience,
     extensions: filters.capabilities?.sieveExtensions,
@@ -238,7 +258,8 @@ export async function updateAccountFilters(
   if (!rules) return null;
   // Without them the forwarding block would lose its spam guard, and moves
   // their folder ids: refused, as the Settings save and the vacation sync do.
-  if (!filters.capabilities && dependsOnCapabilities(rules, filters.parsed.vacationForward, filters.includeVacation)) {
+  const include = filters.includeVacation || includesManaged(filters.vacationScriptName, filters.capabilities);
+  if (!filters.capabilities && dependsOnCapabilities(rules, filters.parsed.vacationForward, include)) {
     throw new SieveCapabilitiesUnknownError();
   }
 

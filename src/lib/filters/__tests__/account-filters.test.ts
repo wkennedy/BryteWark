@@ -31,6 +31,7 @@ import {
   FiltersChangedError,
   OpaqueFiltersError,
   readAccountFilters,
+  renderFiltersScript,
   restoreAccountFilters,
   SieveCapabilitiesUnknownError,
   SwitchedAwayError,
@@ -296,6 +297,54 @@ describe('account scoping and store refresh', () => {
     expect(filters.content).toBe(bulwarkScript([rule('old')]));
     expect(filters.activeScriptId).toBe('v');
     expect(filters.includeVacation).toBe(true);
+  });
+
+  it('never takes the managed script as the filters script', async () => {
+    makeAccount('b', [
+      { id: 'm', name: 'managed', content: 'require "vacation"; vacation "away";', isActive: true },
+      { id: 'f', name: 'filters', content: bulwarkScript([rule('old')]), isActive: false },
+    ]);
+    const filters = await readAccountFilters('b');
+    expect(filters.script?.id).toBe('f');
+    expect(filters.includeVacation).toBe(true);
+    expect(filters.vacationScriptName).toBe('managed');
+  });
+
+  it('rewrites an old vacation include to managed', async () => {
+    const old = generateScript([rule('old')], undefined, { includeVacation: true });
+    expect(old).toContain('"vacation"');
+    makeAccount('b', [
+      { id: 'm', name: 'managed', content: 'require "vacation"; vacation "away";', isActive: false },
+      { id: 'f', name: 'filters', content: old, isActive: true },
+    ]);
+    const filters = await readAccountFilters('b');
+    expect(filters.includeVacation).toBe(true);
+    const out = renderFiltersScript([rule('old')], filters);
+    expect(out).toContain('"managed"');
+    expect(out).not.toContain('"vacation"');
+  });
+
+  it('includes managed in a rule written from a message while the auto-reply is off (Stalwart 1.2)', async () => {
+    const b = makeAccount('b', [
+      { id: 'm', name: 'managed', content: 'require "vacation"; vacation "away";', isActive: false },
+      { id: 'f', name: 'filters', content: bulwarkScript([rule('old')]), isActive: true },
+    ]);
+    const filters = await readAccountFilters('b');
+    expect(filters.includeVacation).toBe(false);
+    expect(renderFiltersScript([rule('old')], filters)).toMatch(/^include :personal :optional "managed";$/m);
+
+    await updateAccountFilters('b', (rules) => insertRuleAtTop(rules, rule('new')));
+    expect(b.content('filters')).toMatch(/^include :personal :optional "managed";$/m);
+    expect(b.active()).toBe('filters');
+  });
+
+  it('leaves the include out while the auto-reply is off before 1.2 (vacation)', async () => {
+    const b = makeAccount('b', [
+      { id: 'v', name: 'vacation', content: 'require "vacation"; vacation "away";', isActive: false },
+      { id: 'f', name: 'filters', content: bulwarkScript([rule('old')]), isActive: true },
+    ]);
+    await updateAccountFilters('b', (rules) => insertRuleAtTop(rules, rule('new')));
+    expect(b.content('filters')).not.toContain('include');
   });
 
   it('refreshes the filter store after a write and an undo for the account it shows', async () => {

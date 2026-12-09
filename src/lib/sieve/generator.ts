@@ -9,6 +9,7 @@ import type {
 } from './types';
 import { PERIOD_REQUIRES, hasPeriod, periodTests } from './period';
 import { VACATION_FORWARD_MARKER, isValidVacationForward, normalizeVacationForward } from './vacation-forward';
+import { LEGACY_VACATION_SCRIPT_NAME, MANAGED_SCRIPT_NAME } from './server-scripts';
 import { isValidVacationAudience, normalizeVacationAudience } from './vacation-audience';
 
 // Ported from the webmail's lib/sieve/generator.ts. Emits an RFC 5228 Sieve
@@ -279,11 +280,20 @@ export interface GenerateOptions {
    */
   externalRequires?: string[];
   /**
-   * Run the server-managed "vacation" script (VacationResponse) from this
-   * one. Only one script can be active, so this keeps the auto-reply working
-   * while the filters stay active.
+   * The auto-reply (VacationResponse) runs from this script: include the
+   * server's vacation script (`vacation`, or `managed` on Stalwart 1.2+),
+   * narrowed to `vacationAudience` when one is set. Only one script can be
+   * active, so this keeps the auto-reply working while the filters stay
+   * active.
    */
   includeVacation?: boolean;
+  /**
+   * Stalwart 1.2+: include the server's `managed` script even while the
+   * auto-reply is off, since it also holds the server's mail rules and
+   * sender lists. Without `includeVacation` it is a plain include, never
+   * narrowed to the audience, and the metadata does not record it.
+   */
+  includeManaged?: boolean;
   /**
    * Forwarding from the vacation card. Always kept in the metadata; it runs
    * while it is switched on, with or without the auto-reply.
@@ -299,10 +309,13 @@ export interface GenerateOptions {
    * lists "mailboxid"; without it they target the folder path only.
    */
   extensions?: string[];
+  /**
+   * Name of the server's vacation script the include names: `vacation`, or
+   * `managed` on Stalwart 1.2+. Default `vacation` (`managed` when only
+   * `includeManaged` is set).
+   */
+  vacationScriptName?: string;
 }
-
-/** Name of the script a server builds for VacationResponse (RFC 9661). */
-export const VACATION_SCRIPT_NAME = 'vacation';
 
 export function generateScript(
   rules: FilterRule[],
@@ -362,7 +375,8 @@ export function generateScript(
 
   const useMailboxId = options.extensions?.includes('mailboxid') ?? false;
   const bulwarkRequires = computeRequires(bulwarkRules, vacation, useMailboxId, options.extensions);
-  if (options.includeVacation) bulwarkRequires.push('include');
+  const include = options.includeVacation || options.includeManaged;
+  if (include) bulwarkRequires.push('include');
   if (options.includeVacation && metadata.vacationAudience) bulwarkRequires.push('envelope');
 
   // Forwarding from the vacation card runs whenever it is switched on, with
@@ -383,13 +397,15 @@ export function generateScript(
     lines.push(`require [${allRequires.map(r => `"${r}"`).join(', ')}];`);
   }
 
-  if (options.includeVacation) {
+  if (include) {
     // The "# Vacation auto-reply" comment marks the block as Bulwark's, so
     // the parser does not re-import it as an external rule.
     lines.push('');
     lines.push('# Vacation auto-reply');
-    const include = `include :personal :optional "${VACATION_SCRIPT_NAME}";`;
-    const audience = metadata.vacationAudience;
+    const scriptName = options.vacationScriptName ?? (options.includeManaged ? MANAGED_SCRIPT_NAME : LEGACY_VACATION_SCRIPT_NAME);
+    const include = `include :personal :optional "${scriptName}";`;
+    // Narrowed only while the auto-reply runs from here.
+    const audience = options.includeVacation ? metadata.vacationAudience : undefined;
     if (audience) {
       // Only senders from (or not from) the account's own domains. The reply
       // goes to the envelope sender, so that is the address to judge: a From
